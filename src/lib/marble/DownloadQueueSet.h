@@ -20,7 +20,6 @@
 #include <QQueue>
 #include <QObject>
 #include <QSet>
-#include <QStack>
 
 #include "DownloadPolicy.h"
 
@@ -87,13 +86,11 @@ public:
   void addJob(HttpJob * const job);
 
   void activateJobs();
-  void retryJobs();
   void purgeJobs();
 
 Q_SIGNALS:
   void jobAdded();
   void jobRemoved();
-  void jobRetry();
   void jobFinished(const QByteArray& data, const QString& destinationFileName,
                    const QString& id);
   void jobRedirected(const QUrl& newSourceUrl, const QString& destinationFileName,
@@ -118,7 +115,7 @@ private:
   /** This is the first stage a job enters, from this queue it will get
    *  into the activatedJobs container.
    */
-  class JobStack
+  class JobQueue
   {
 public:
     bool contains(const QString& destinationFileName) const;
@@ -128,11 +125,11 @@ public:
     void push(HttpJob * const);
 
 private:
-    QStack<HttpJob *> m_jobs;
+    QQueue<HttpJob *> m_jobs;
     QSet<QString> m_jobsContent;
   };
 
-  JobStack m_jobs;
+  JobQueue m_jobs;
 
   /// Contains the jobs which are currently being downloaded.
   QList<HttpJob *> m_activeJobs;

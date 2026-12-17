@@ -19,6 +19,9 @@
 
 #include "HttpJob.h"
 
+#include <QRandomGenerator>
+#include <QTimer>
+
 namespace Marble {
 
 DownloadQueueSet::DownloadQueueSet(QObject * const parent)
@@ -78,7 +81,7 @@ bool DownloadQueueSet::canAcceptJob(const QUrl& sourceUrl,
 
 void DownloadQueueSet::addJob(HttpJob * const job)
 {
-  m_jobs.push(job);
+  m_jobs.enqueue(job);
   mDebug() << "addJob: new job queue size:" << m_jobs.count();
   emit jobAdded();
   emit progressChanged(m_activeJobs.size(), m_jobs.count());
@@ -89,19 +92,8 @@ void DownloadQueueSet::activateJobs()
 {
   while(!m_jobs.isEmpty() && m_activeJobs.count() < m_downloadPolicy.maximumConnections())
   {
-    HttpJob * const job = m_jobs.pop();
+    HttpJob * const job = m_jobs.dequeue();
     activateJob(job);
-  }
-}
-
-void DownloadQueueSet::retryJobs()
-{
-  while(!m_retryQueue.isEmpty())
-  {
-    HttpJob * const job = m_retryQueue.dequeue();
-    mDebug() << "Requeuing" << job->destinationFileName();
-    // FIXME: addJob calls activateJobs every time
-    addJob(job);
   }
 }
 
@@ -110,7 +102,7 @@ void DownloadQueueSet::purgeJobs()
   // purge all waiting jobs
   while(!m_jobs.isEmpty())
   {
-    HttpJob * const job = m_jobs.pop();
+    HttpJob * const job = m_jobs.dequeue();
     job->deleteLater();
   }
 
@@ -161,18 +153,26 @@ void DownloadQueueSet::retryOrBlacklistJob(HttpJob *job, const int errorCode)
   {
     mDebug() << QString("Download of %1 to %2 failed, but trying again soon").arg(job->sourceUrl().toString(), job->destinationFileName());
     m_retryQueue.enqueue(job);
-    emit jobRetry();
+    const int delay = (1000 << job->retryCount()) + QRandomGenerator::global()->bounded(250);
+    QTimer::singleShot(delay, job, [this, job]() {
+      if(m_retryQueue.removeOne(job))
+        addJob(job);
+    });
   }
   else
   {
     mDebug() << "JOB-address: " << job
              << "Blacklist-size:" << m_jobBlackList.size()
              << "err:" << errorCode;
-    m_jobBlackList.insert(job->sourceUrl().toString());
+    const QString sourceUrl = job->sourceUrl().toString();
+    m_jobBlackList.insert(sourceUrl);
     mDebug() << QString("Download of %1 Blacklisted. "
                         "Number of blacklist items: %2")
       .arg(job->destinationFileName())
       .arg(m_jobBlackList.size());
+    QTimer::singleShot(300000, this, [this, sourceUrl]() {
+      m_jobBlackList.remove(sourceUrl);
+    });
 
     job->deleteLater();
   }
@@ -252,33 +252,33 @@ bool DownloadQueueSet::jobIsBlackListed(const QUrl& sourceUrl) const
   return pos != m_jobBlackList.constEnd();
 }
 
-inline bool DownloadQueueSet::JobStack::contains(const QString& destinationFileName) const
+inline bool DownloadQueueSet::JobQueue::contains(const QString& destinationFileName) const
 {
   return m_jobsContent.contains(destinationFileName);
 }
 
-inline int DownloadQueueSet::JobStack::count() const
+inline int DownloadQueueSet::JobQueue::count() const
 {
   return m_jobs.count();
 }
 
-inline bool DownloadQueueSet::JobStack::isEmpty() const
+inline bool DownloadQueueSet::JobQueue::isEmpty() const
 {
   return m_jobs.isEmpty();
 }
 
-inline HttpJob *DownloadQueueSet::JobStack::pop()
+inline HttpJob *DownloadQueueSet::JobQueue::pop()
 {
-  HttpJob * const job = m_jobs.pop();
+  HttpJob * const job = m_jobs.dequeue();
   bool const removed = m_jobsContent.remove(job->destinationFileName());
   Q_UNUSED(removed); // for Q_ASSERT in release mode
   Q_ASSERT(removed);
   return job;
 }
 
-inline void DownloadQueueSet::JobStack::push(HttpJob * const job)
+inline void DownloadQueueSet::JobQueue::push(HttpJob * const job)
 {
-  m_jobs.push(job);
+  m_jobs.enqueue(job);
   m_jobsContent.insert(job->destinationFileName());
 }
 

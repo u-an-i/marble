@@ -25,6 +25,7 @@
 #include <QMetaType>
 #include <QImage>
 #include <QUrl>
+#include <QtConcurrent/QtConcurrent>
 
 #include "GeoSceneTextureTileDataset.h"
 #include "GeoSceneTileDataset.h"
@@ -43,6 +44,13 @@ Q_DECLARE_METATYPE(Marble::DownloadUsage)
 
 namespace Marble {
 
+struct TileLoader::TileImageResult
+{
+  QImage image;
+  bool exact = false;
+  bool expired = false;
+};
+
 TileLoader::TileLoader(HttpDownloadManager * const downloadManager, const PluginManager *pluginManager) :
   m_pluginManager(pluginManager)
 {
@@ -53,52 +61,99 @@ TileLoader::TileLoader(HttpDownloadManager * const downloadManager, const Plugin
           SLOT(updateTile(QString,QString)));
   connect(downloadManager, SIGNAL(downloadComplete(QByteArray,QString)),
           SLOT(updateTile(QByteArray,QString)));
+  m_imageCache.setMaxCost(64 * 1024);
 }
 
 TileLoader::~TileLoader()
 {
-  // nothing to do
+  for(auto watcher : std::as_const(m_diskWatchers))
+  {
+    disconnect(watcher, nullptr, this, nullptr);
+    delete watcher;
+  }
+  for(auto watcher : std::as_const(m_decodeWatchers))
+  {
+    disconnect(watcher, nullptr, this, nullptr);
+    delete watcher;
+  }
 }
 
-// If the tile image file is locally available:
-// - if not expired: create ImageTile, set state to "uptodate", return it => done
-// - if expired: create TextureTile, state is set to Expired by default, trigger dl,
+// Return cached imagery immediately and load disk images or ancestors asynchronously.
 QImage TileLoader::loadTileImage(GeoSceneTextureTileDataset const *textureLayer, TileId const& tileId, DownloadUsage const usage,
                                  QHash<QString, QString> keys)
 {
-  TileStatus status = tileStatus(textureLayer, tileId);
-  if(status != Missing)
+  if(QImage *image = m_imageCache.object(tileId))
+    return *image;
+
+  if(!m_pendingDownloads.contains(tileId))
   {
-    // check if an update should be triggered
+    QList<QPair<QString, TileId>> candidates;
+    candidates.append(qMakePair(tileFileName(textureLayer, tileId, true), tileId));
 
-    if(status == Available)
+    const int minimumLevel = textureLayer->minimumTileLevel();
+    for(int level = qMax(0, tileId.zoomLevel() - 1); level >= 0; --level)
     {
-      mDebug() << Q_FUNC_INFO << tileId << "StateUptodate";
-    }
-    else
-    {
-      Q_ASSERT(status == Expired);
-      mDebug() << Q_FUNC_INFO << tileId << "StateExpired";
-      triggerDownload(textureLayer, tileId, usage, keys);
+      if(level > 0 && level < minimumLevel)
+        continue;
+      const int deltaLevel = tileId.zoomLevel() - level;
+      const TileId parentId(tileId.mapThemeIdHash(), level, tileId.x() >> deltaLevel, tileId.y() >> deltaLevel);
+      candidates.append(qMakePair(tileFileName(textureLayer, parentId, true), parentId));
+      candidates.append(qMakePair(tileFileName(textureLayer, parentId, false), parentId));
     }
 
-    QImage const image(tileFileName(textureLayer, tileId, true /* cache */));
-    if(!image.isNull())
-    {
-      // file is there, so create and return a tile object in any case
-      return image;
-    }
+    const DownloadRequest request = downloadRequest(textureLayer, tileId, usage, keys);
+    m_pendingDownloads.insert(tileId, request);
+    auto watcher = new QFutureWatcher<TileImageResult>(this);
+    m_diskWatchers.insert(watcher, tileId);
+    connect(watcher, &QFutureWatcher<TileImageResult>::finished, this, [this, watcher]() {
+      const TileId id = m_diskWatchers.take(watcher);
+      const TileImageResult result = watcher->result();
+      const DownloadRequest request = m_pendingDownloads.take(id);
+      watcher->deleteLater();
+
+      if(!result.image.isNull() && !m_imageCache.contains(id))
+      {
+        m_imageCache.insert(id, new QImage(result.image), qMax(1, static_cast<int>(result.image.sizeInBytes() / 1024)));
+        emit tileCompleted(id, result.image);
+      }
+      if((!result.exact || result.expired) && !request.sourceUrl.isEmpty())
+        emit downloadTile(request.sourceUrl, request.destinationFileName, request.id, request.usage);
+    });
+
+    const int expireSeconds = textureLayer->expire();
+    watcher->setFuture(QtConcurrent::run([candidates, requestedId = tileId, expireSeconds]() {
+      TileImageResult result;
+      for(const auto& candidate : candidates)
+      {
+        const QFileInfo info(candidate.first);
+        if(!info.exists())
+          continue;
+        QImage image(candidate.first);
+        if(image.isNull())
+          continue;
+
+        result.exact = candidate.second == requestedId;
+        result.expired = result.exact && info.lastModified().secsTo(QDateTime::currentDateTime()) >= expireSeconds;
+        if(result.exact)
+        {
+          result.image = image;
+          return result;
+        }
+
+        const int deltaLevel = requestedId.zoomLevel() - candidate.second.zoomLevel();
+        const int restTileX = requestedId.x() % (1 << deltaLevel);
+        const int restTileY = requestedId.y() % (1 << deltaLevel);
+        const int partWidth = qMax(1, image.width() >> deltaLevel);
+        const int partHeight = qMax(1, image.height() >> deltaLevel);
+        result.image = image.copy(restTileX * partWidth, restTileY * partHeight, partWidth, partHeight).
+                       scaled(image.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
+        return result;
+      }
+      return result;
+    }));
   }
 
-  // tile was not locally available => trigger download and look for tiles in other levels
-  // for scaling
-
-  QImage replacementTile = scaledLowerLevelTile(textureLayer, tileId);
-  Q_ASSERT(!replacementTile.isNull());
-
-  triggerDownload(textureLayer, tileId, usage, keys);
-
-  return replacementTile;
+  return scaledLowerLevelTile(textureLayer, tileId);
 }
 
 GeoDataDocument *TileLoader::loadTileVectorData(GeoSceneVectorTileDataset const *textureLayer, TileId const& tileId,
@@ -240,13 +295,25 @@ void TileLoader::updateTile(QByteArray const& data, QString const& idStr)
 
   TileId const id = TileId(sourceDir, zoomLevel, tileX, tileY);
 
-  if(origin == GeoSceneTypes::GeoSceneTextureTileType)
+  if(origin == GeoSceneTypes::GeoSceneTextureTileType && !m_decodingTiles.contains(id))
   {
-    QImage const tileImage = QImage::fromData(data);
-    if(tileImage.isNull())
-      return;
+    m_decodingTiles.insert(id);
+    auto watcher = new QFutureWatcher<QImage>(this);
+    m_decodeWatchers.insert(watcher, id);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher]() {
+      const TileId id = m_decodeWatchers.take(watcher);
+      m_decodingTiles.remove(id);
+      const QImage image = watcher->result();
+      watcher->deleteLater();
+      if(image.isNull())
+        return;
 
-    emit tileCompleted(id, tileImage);
+      m_imageCache.insert(id, new QImage(image), qMax(1, static_cast<int>(image.sizeInBytes() / 1024)));
+      emit tileCompleted(id, image);
+    });
+    watcher->setFuture(QtConcurrent::run([data]() {
+      return QImage::fromData(data);
+    }));
   }
 }
 
@@ -316,75 +383,53 @@ QString TileLoader::tileFileName(const GeoSceneTileDataset *tileData, const Tile
 void TileLoader::triggerDownload(GeoSceneTileDataset const *tileData, TileId const& id, DownloadUsage const usage,
                                  QHash<QString, QString> keys)
 {
-  if(id.zoomLevel() > 0)
-  {
-    int minValue = tileData->maximumTileLevel() == -1 ? id.zoomLevel() : qMin(id.zoomLevel(), tileData->maximumTileLevel());
-    if(id.zoomLevel() != qMax(tileData->minimumTileLevel(), minValue))
-    {
-      // Download only level 0 tiles and tiles between minimum and maximum tile level
-      return;
-    }
-  }
-
-  QUrl const sourceUrl = tileData->downloadUrl(id, keys);
-  QString const destFileName = tileData->relativeTileFileName(id);
-  QString const idStr =
-    QString("%1:%2:%3:%4:%5").arg(tileData->nodeType()).arg(tileData->sourceDir()).arg(id.zoomLevel()).arg(id.x()).arg(id.y());
-  emit downloadTile(sourceUrl, destFileName, idStr, usage);
+  const DownloadRequest request = downloadRequest(tileData, id, usage, keys);
+  if(!request.sourceUrl.isEmpty())
+    emit downloadTile(request.sourceUrl, request.destinationFileName, request.id, request.usage);
 }
 
-QImage TileLoader::scaledLowerLevelTile(const GeoSceneTextureTileDataset *textureData, TileId const& id)
+TileLoader::DownloadRequest TileLoader::downloadRequest(GeoSceneTileDataset const *tileData, TileId const& id,
+                                                        DownloadUsage const usage, QHash<QString, QString> keys) const
 {
-  mDebug() << Q_FUNC_INFO << id;
-
-  int const minimumLevel = textureData->minimumTileLevel();
-  for( int level = qMax<int>(0, id.zoomLevel() - 1); level >= 0; --level )
+  DownloadRequest request;
+  if(id.zoomLevel() > 0)
   {
-    if(level > 0 && level < minimumLevel)
-    {
-      continue;
-    }
-    int const deltaLevel = id.zoomLevel() - level;
-
-    TileId const replacementTileId(id.mapThemeIdHash(), level,
-                                   id.x() >> deltaLevel, id.y() >> deltaLevel);
-
-    // First look into cache
-    QString fileName = tileFileName(textureData, replacementTileId, true /* cache */);
-    if(!QFile::exists(fileName))
-      // not in cache - use top level 0/0/0 tile from theme
-      fileName = tileFileName(textureData, replacementTileId, false /* cache */);
-
-    mDebug() << "TileLoader::scaledLowerLevelTile" << "trying" << fileName;
-    QImage toScale = QFile::exists(fileName) ? QImage(fileName) : QImage();
-
-    if(level == 0 && toScale.isNull())
-    {
-      mDebug() << "No level zero tile installed in map theme dir. Falling back to a transparent image for now.";
-      QSize tileSize = textureData->tileSize();
-      Q_ASSERT(!tileSize.isEmpty());         // assured by textureLayer
-      toScale = QImage(tileSize, QImage::Format_ARGB32_Premultiplied);
-      toScale.fill(qRgba(0, 0, 0, 0));
-    }
-
-    if(!toScale.isNull())
-    {
-      // which rect to scale?
-      int const restTileX = id.x() % (1 << deltaLevel);
-      int const restTileY = id.y() % (1 << deltaLevel);
-      int const partWidth = qMax(1, toScale.width() >> deltaLevel);
-      int const partHeight = qMax(1, toScale.height() >> deltaLevel);
-      int const startX = restTileX * partWidth;
-      int const startY = restTileY * partHeight;
-      mDebug() << "QImage::copy:" << startX << startY << partWidth << partHeight;
-      QImage const part = toScale.copy(startX, startY, partWidth, partHeight);
-      mDebug() << "QImage::scaled:" << toScale.size();
-      return part.scaled(toScale.size());
-    }
+    const int minValue = tileData->maximumTileLevel() == -1 ? id.zoomLevel() : qMin(id.zoomLevel(), tileData->maximumTileLevel());
+    if(id.zoomLevel() != qMax(tileData->minimumTileLevel(), minValue))
+      return request;
   }
 
-  Q_ASSERT_X(false, "scaled image", "level zero image missing");     // not reached
-  return QImage();
+  request.sourceUrl = tileData->downloadUrl(id, keys);
+  request.destinationFileName = tileData->relativeTileFileName(id);
+  request.id = QString("%1:%2:%3:%4:%5").arg(tileData->nodeType()).arg(tileData->sourceDir()).arg(id.zoomLevel()).arg(id.x()).arg(id.y());
+  request.usage = usage;
+  return request;
+}
+
+QImage TileLoader::scaledLowerLevelTile(const GeoSceneTextureTileDataset *textureData, TileId const& id) const
+{
+  const int minimumLevel = textureData->minimumTileLevel();
+  for(int level = qMax(0, id.zoomLevel() - 1); level >= 0; --level)
+  {
+    if(level > 0 && level < minimumLevel)
+      continue;
+    const int deltaLevel = id.zoomLevel() - level;
+    const TileId parentId(id.mapThemeIdHash(), level, id.x() >> deltaLevel, id.y() >> deltaLevel);
+    const QImage *parent = m_imageCache.object(parentId);
+    if(parent == nullptr)
+      continue;
+
+    const int restTileX = id.x() % (1 << deltaLevel);
+    const int restTileY = id.y() % (1 << deltaLevel);
+    const int partWidth = qMax(1, parent->width() >> deltaLevel);
+    const int partHeight = qMax(1, parent->height() >> deltaLevel);
+    return parent->copy(restTileX * partWidth, restTileY * partHeight, partWidth, partHeight).
+           scaled(parent->size(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
+  }
+
+  QImage placeholder(textureData->tileSize(), QImage::Format_ARGB32_Premultiplied);
+  placeholder.fill(Qt::transparent);
+  return placeholder;
 }
 
 GeoDataDocument *TileLoader::openVectorFile(const QString& fileName) const

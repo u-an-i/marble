@@ -15,6 +15,7 @@
 #include <QList>
 #include <QMap>
 #include <QTimer>
+#include <QThread>
 #include <QNetworkAccessManager>
 
 #include "DownloadPolicy.h"
@@ -27,10 +28,7 @@ using namespace Marble;
 
 QString HttpDownloadManager::userAgentOverride;
 
-// Time before a failed download job is requeued in ms
-const quint32 requeueTime = 60000;
-
-class Q_DECL_HIDDEN HttpDownloadManager::Private
+class Q_DECL_HIDDEN HttpDownloadManager::Private : public QObject
 {
 public:
   Private(HttpDownloadManager *parent, StoragePolicy *policy);
@@ -40,13 +38,10 @@ public:
   void connectQueueSet(DownloadQueueSet *);
   bool hasDownloadPolicy(const DownloadPolicy& policy) const;
   void finishJob(const QByteArray&, const QString&, const QString& id);
-  void requeue();
-  void startRetryTimer();
 
   DownloadQueueSet *findQueues(const QString& hostName, const DownloadUsage usage);
 
   HttpDownloadManager *m_downloadManager;
-  QTimer m_requeueTimer;
   /**
    * Contains per download policy a queue set containing of
    * - a queue where jobs are waiting for being activated (=downloaded)
@@ -56,13 +51,13 @@ public:
   QMap<DownloadUsage, DownloadQueueSet *> m_defaultQueueSets;
   StoragePolicy *const m_storagePolicy;
   QNetworkAccessManager m_networkAccessManager;
+  QThread m_thread;
   bool m_acceptJobs;
 
 };
 
 HttpDownloadManager::Private::Private(HttpDownloadManager *parent, StoragePolicy *policy)
   : m_downloadManager(parent),
-  m_requeueTimer(),
   m_storagePolicy(policy),
   m_networkAccessManager(),
   m_acceptJobs(true)
@@ -107,57 +102,60 @@ DownloadQueueSet *HttpDownloadManager::Private::findQueues(const QString& hostNa
 HttpDownloadManager::HttpDownloadManager(StoragePolicy *policy)
   : d(new Private(this, policy))
 {
-  d->m_requeueTimer.setInterval(requeueTime);
-  connect(&d->m_requeueTimer, SIGNAL(timeout()), this, SLOT(requeue()));
   d->connectDefaultQueueSets();
+  d->moveToThread(&d->m_thread);
+  d->m_thread.start();
 }
 
 HttpDownloadManager::~HttpDownloadManager()
 {
+  d->m_thread.quit();
+  d->m_thread.wait();
   delete d;
 }
 
 void HttpDownloadManager::setDownloadEnabled(const bool enable)
 {
-  // d->m_networkAccessManager.setNetworkAccessible(enable ? QNetworkAccessManager::Accessible : QNetworkAccessManager::NotAccessible);
-  d->m_acceptJobs = enable;
-  QList<QPair<DownloadPolicyKey, DownloadQueueSet *> >::iterator pos = d->m_queueSets.begin();
-  QList<QPair<DownloadPolicyKey, DownloadQueueSet *> >::iterator const end = d->m_queueSets.end();
-  for(; pos != end; ++pos )
-  {
-    pos->second->purgeJobs();
-  }
-
+  QMetaObject::invokeMethod(d, [this, enable]() {
+    d->m_acceptJobs = enable;
+    for(const auto& queue : std::as_const(d->m_queueSets))
+      queue.second->purgeJobs();
+    for(DownloadQueueSet *queue : std::as_const(d->m_defaultQueueSets))
+      queue->purgeJobs();
+  }, Qt::QueuedConnection);
 }
 
 void HttpDownloadManager::addDownloadPolicy(const DownloadPolicy& policy)
 {
-  if(d->hasDownloadPolicy(policy))
-    return;
-  DownloadQueueSet * const queueSet = new DownloadQueueSet(policy, this);
-  d->connectQueueSet(queueSet);
-  d->m_queueSets.append(QPair<DownloadPolicyKey, DownloadQueueSet *>
-                          (queueSet->downloadPolicy().key(), queueSet));
+  QMetaObject::invokeMethod(d, [this, policy]() {
+    if(d->hasDownloadPolicy(policy))
+      return;
+    DownloadQueueSet * const queueSet = new DownloadQueueSet(policy, d);
+    d->connectQueueSet(queueSet);
+    d->m_queueSets.append(QPair<DownloadPolicyKey, DownloadQueueSet *>(queueSet->downloadPolicy().key(), queueSet));
+  }, Qt::QueuedConnection);
 }
 
 void HttpDownloadManager::addJob(const QUrl& sourceUrl, const QString& destFileName,
                                  const QString& id, const DownloadUsage usage)
 {
-  if(!d->m_acceptJobs)
-  {
-    mDebug() << Q_FUNC_INFO << "Working offline, not adding job";
-    return;
-  }
+  QMetaObject::invokeMethod(d, [this, sourceUrl, destFileName, id, usage]() {
+    if(!d->m_acceptJobs)
+    {
+      mDebug() << Q_FUNC_INFO << "Working offline, not adding job";
+      return;
+    }
 
-  DownloadQueueSet * const queueSet = d->findQueues(sourceUrl.host(), usage);
-  if(queueSet->canAcceptJob(sourceUrl, destFileName))
-  {
-    HttpJob * const job = new HttpJob(sourceUrl, destFileName, id, &d->m_networkAccessManager);
-    job->setUserAgentPluginId("QNamNetworkPlugin");
-    job->setDownloadUsage(usage);
-    mDebug() << "adding job " << sourceUrl;
-    queueSet->addJob(job);
-  }
+    DownloadQueueSet * const queueSet = d->findQueues(sourceUrl.host(), usage);
+    if(queueSet->canAcceptJob(sourceUrl, destFileName))
+    {
+      HttpJob * const job = new HttpJob(sourceUrl, destFileName, id, &d->m_networkAccessManager);
+      job->setUserAgentPluginId("QNamNetworkPlugin");
+      job->setDownloadUsage(usage);
+      mDebug() << "adding job " << sourceUrl;
+      queueSet->addJob(job);
+    }
+  }, Qt::QueuedConnection);
 }
 
 void HttpDownloadManager::Private::finishJob(const QByteArray& data, const QString& destinationFileName,
@@ -180,24 +178,6 @@ void HttpDownloadManager::Private::finishJob(const QByteArray& data, const QStri
   }
 }
 
-void HttpDownloadManager::Private::requeue()
-{
-  m_requeueTimer.stop();
-
-  QList<QPair<DownloadPolicyKey, DownloadQueueSet *> >::iterator pos = m_queueSets.begin();
-  QList<QPair<DownloadPolicyKey, DownloadQueueSet *> >::iterator const end = m_queueSets.end();
-  for(; pos != end; ++pos )
-  {
-    (*pos).second->retryJobs();
-  }
-}
-
-void HttpDownloadManager::Private::startRetryTimer()
-{
-  if(!m_requeueTimer.isActive())
-    m_requeueTimer.start();
-}
-
 void HttpDownloadManager::Private::connectDefaultQueueSets()
 {
   QMap<DownloadUsage, DownloadQueueSet *>::iterator pos = m_defaultQueueSets.begin();
@@ -209,10 +189,13 @@ void HttpDownloadManager::Private::connectDefaultQueueSets()
 void HttpDownloadManager::Private::connectQueueSet(DownloadQueueSet *queueSet)
 {
   connect(queueSet, SIGNAL(jobFinished(QByteArray,QString,QString)),
-          m_downloadManager, SLOT(finishJob(QByteArray,QString,QString)));
-  connect(queueSet, SIGNAL(jobRetry()), m_downloadManager, SLOT(startRetryTimer()));
-  connect(queueSet, SIGNAL(jobRedirected(QUrl,QString,QString,DownloadUsage)),
-          m_downloadManager, SLOT(addJob(QUrl,QString,QString,DownloadUsage)));
+          this, SLOT(finishJob(QByteArray,QString,QString)));
+  connect(queueSet, &DownloadQueueSet::jobRedirected, m_downloadManager,
+          [manager = m_downloadManager](const QUrl& url, const QString& fileName, const QString& id, DownloadUsage usage) {
+    QMetaObject::invokeMethod(manager, [manager, url, fileName, id, usage]() {
+      manager->addJob(url, fileName, id, usage);
+    }, Qt::QueuedConnection);
+  });
   // relay jobAdded/jobRemoved signals (interesting for progress bar)
   connect(queueSet, SIGNAL(jobAdded()), m_downloadManager, SIGNAL(jobAdded()));
   connect(queueSet, SIGNAL(jobRemoved()), m_downloadManager, SIGNAL(jobRemoved()));

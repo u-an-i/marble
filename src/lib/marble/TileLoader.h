@@ -21,6 +21,11 @@
 #define MARBLE_TILELOADER_H
 
 #include <QObject>
+#include <QCache>
+#include <QFutureWatcher>
+#include <QImage>
+#include <QSet>
+#include <QUrl>
 
 #include "TileId.h"
 #include "GeoDataContainer.h"
@@ -93,11 +98,27 @@ Q_SIGNALS:
 private:
   static QString tileFileName(GeoSceneTileDataset const *tileData, TileId const& tileId, bool cache);
   void triggerDownload(GeoSceneTileDataset const *tileData, TileId const&, DownloadUsage const, QHash<QString, QString> keys);
-  static QImage scaledLowerLevelTile(GeoSceneTextureTileDataset const *textureData, TileId const&);
+  struct TileImageResult;
+  struct DownloadRequest
+  {
+    QUrl sourceUrl;
+    QString destinationFileName;
+    QString id;
+    DownloadUsage usage = DownloadBrowse;
+  };
+
+  QImage scaledLowerLevelTile(GeoSceneTextureTileDataset const *textureData, TileId const&) const;
+  DownloadRequest downloadRequest(GeoSceneTileDataset const *tileData, TileId const&, DownloadUsage const,
+                                  QHash<QString, QString> keys) const;
   GeoDataDocument *openVectorFile(const QString& filename) const;
 
   // For vectorTile parsing
   PluginManager const *m_pluginManager;
+  QCache<TileId, QImage> m_imageCache;
+  QHash<QFutureWatcher<TileImageResult> *, TileId> m_diskWatchers;
+  QHash<QFutureWatcher<QImage> *, TileId> m_decodeWatchers;
+  QHash<TileId, DownloadRequest> m_pendingDownloads;
+  QSet<TileId> m_decodingTiles;
 };
 
 }

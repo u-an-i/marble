@@ -16,6 +16,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 // Marble
 #include "MarbleDebug.h"
@@ -59,8 +60,8 @@ bool FileStoragePolicy::updateFile(const QString& fileName, const QByteArray& da
   if(!QDir(localFileDirPath).exists())
     QDir::root().mkpath(localFileDirPath);
 
-  // ... and save the file content
-  QFile file(fullName);
+  const qint64 oldSize = info.size();
+  QSaveFile file(fullName);
   if(!file.open(QIODevice::WriteOnly))
   {
     m_errorMsg = QString("%1: %2").arg(fullName).arg(file.errorString());
@@ -68,19 +69,14 @@ bool FileStoragePolicy::updateFile(const QString& fileName, const QByteArray& da
     return false;
   }
 
-  quint64 oldSize = file.size();
-
-  if(!file.write(data))
+  if(file.write(data) != data.size() || !file.commit())
   {
     m_errorMsg = QString("%1: %2").arg(fullName).arg(file.errorString());
     qCritical() << "file.write" << m_errorMsg;
-    emit sizeChanged(file.size() - oldSize);
     return false;
   }
 
-  emit sizeChanged(file.size() - oldSize);
-  file.close();
-
+  emit sizeChanged(data.size() - oldSize);
   return true;
 }
 

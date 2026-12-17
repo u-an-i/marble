@@ -118,8 +118,6 @@ private:
   Private * const d;
 
   Q_PRIVATE_SLOT(d, void finishJob(const QByteArray&, const QString&, const QString& id))
-  Q_PRIVATE_SLOT(d, void requeue())
-  Q_PRIVATE_SLOT(d, void startRetryTimer())
 
   static QString userAgentOverride;
 };

@@ -105,6 +105,11 @@ bool HttpJob::tryAgain()
   }
 }
 
+int HttpJob::retryCount() const
+{
+  return 3 - d->m_trialsLeft;
+}
+
 DownloadUsage HttpJob::downloadUsage() const
 {
   return d->m_downloadUsage;
@@ -129,6 +134,7 @@ void HttpJob::execute()
 {
   QNetworkRequest request(d->m_sourceUrl);
   request.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+  request.setTransferTimeout(30000);
 
   QByteArray useragent = userAgent();
   request.setRawHeader("User-Agent", useragent);

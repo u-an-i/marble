@@ -48,6 +48,7 @@ public:
   void setDestinationFileName(const QString&);
 
   bool tryAgain();
+  int retryCount() const;
 
   DownloadUsage downloadUsage() const;
   void setDownloadUsage(const DownloadUsage);
